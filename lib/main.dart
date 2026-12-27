@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'app_notice.dart';
 import 'app_theme.dart';
 import 'dashboard_controller.dart';
@@ -22,8 +23,19 @@ class _OpenClashAppState extends State<OpenClashApp> {
   late final lightTheme = openClashTheme(Brightness.light);
   late final darkTheme = openClashTheme(Brightness.dark);
 
+  static const network = MethodChannel('openclash/network');
+
+  @override
+  void initState() {
+    super.initState();
+    network.setMethodCallHandler((call) async {
+      if (call.method == 'available') controller.networkAvailable();
+    });
+  }
+
   @override
   void dispose() {
+    network.setMethodCallHandler(null);
     if (widget.controller == null) controller.dispose();
     super.dispose();
   }

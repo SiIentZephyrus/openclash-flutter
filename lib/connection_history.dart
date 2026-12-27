@@ -5,6 +5,8 @@ class ConnectionHistory {
   static const retention = Duration(minutes: 5);
   final int maxEnded;
   final _records = <String, _Record>{};
+  Set<String> _active = {};
+  bool isActive(Object? id) => _active.contains(id);
   final _ended = <String>{};
 
   List<Map<String, dynamic>> get connections =>
@@ -22,11 +24,13 @@ class ConnectionHistory {
       _records[id] = _Record(Map<String, dynamic>.of(item));
       _ended.remove(id);
     }
-    for (final entry in _records.entries) {
-      if (!active.contains(entry.key) && _ended.add(entry.key)) {
-        entry.value.endedAt = now;
+    for (final id in _active) {
+      if (!active.contains(id)) {
+        _ended.add(id);
+        _records[id]!.endedAt = now;
       }
     }
+    _active = active;
     while (_ended.length > maxEnded) {
       _removeOldest();
     }
@@ -48,6 +52,7 @@ class ConnectionHistory {
   }
 
   void clear() {
+    _active.clear();
     _records.clear();
     _ended.clear();
   }

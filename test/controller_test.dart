@@ -249,7 +249,12 @@ void main() {
       try {
         await controller.connect('http://127.0.0.1:${server.port}', 'secret');
         expect(controller.connected, isTrue);
-        for (var i = 0; i < 100 && controller.logs.isEmpty; i++) {
+        // The traffic and log sockets deliver their first frames independently.
+        for (
+          var i = 0;
+          i < 100 && (controller.logs.isEmpty || controller.down == 0);
+          i++
+        ) {
           await Future<void>.delayed(const Duration(milliseconds: 10));
         }
         expect(controller.logs.single.message, 'live test log');

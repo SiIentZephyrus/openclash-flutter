@@ -4,6 +4,15 @@ import 'package:openclash_client/main.dart';
 import 'package:openclash_client/models.dart';
 import 'support/fixture_controller.dart';
 
+class _SearchProbe {
+  int reads = 0;
+  @override
+  String toString() {
+    reads++;
+    return 'probe';
+  }
+}
+
 class StreamFixture extends FixtureController {
   void publishConnections(List<Map<String, dynamic>> items) {
     connections = items;
@@ -52,6 +61,51 @@ void main() {
     });
     return c;
   }
+
+  testWidgets(
+    'large lists skip hidden and empty searches and reuse rule text',
+    (tester) async {
+      final c = await mount(tester, '连接');
+      final rules = _SearchProbe();
+      final live = _SearchProbe();
+      c.rules = List.generate(
+        10000,
+        (i) => {
+          'type': 'DOMAIN',
+          'payload': 'rule-$i',
+          'proxy': 'DIRECT',
+          'probe': rules,
+        },
+      );
+      c.publishConnections(
+        List.generate(3000, (i) => {...connection('host-$i'), 'probe': live}),
+      );
+      await tester.pumpAndSettle();
+      expect(live.reads, 0);
+      expect(rules.reads, 0);
+      await tester.tap(find.text('路由规则 10000'));
+      await tester.pumpAndSettle();
+      expect(rules.reads, 0);
+      final field = find.byKey(const ValueKey('connection-search'));
+      await tester.enterText(field, 'RULE-9999');
+      await tester.pumpAndSettle();
+      expect(find.text('rule-9999'), findsOneWidget);
+      expect(rules.reads, 10000);
+      c.publishConnections([connection('changed')]);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'RULE-9998');
+      await tester.pumpAndSettle();
+      expect(find.text('rule-9998'), findsOneWidget);
+      expect(rules.reads, 10000);
+      expect(live.reads, 0);
+      c.rules = [
+        {'type': 'DOMAIN', 'payload': 'rule-9998-new', 'proxy': 'DIRECT'},
+      ];
+      c.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.text('rule-9998-new'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'connection search includes recently ended and new connections without pausing',

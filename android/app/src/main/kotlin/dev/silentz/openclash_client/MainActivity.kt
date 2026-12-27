@@ -1,6 +1,9 @@
 package dev.silentz.openclash_client
 
 import android.app.Activity
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
 import android.content.ClipData
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -18,8 +21,34 @@ class MainActivity : FlutterActivity() {
 
     private var pendingExport: PendingExport? = null
 
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        networkCallback?.let {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
+        }
+        networkCallback = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "openclash/network")
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        if (networkCallback === this) channel.invokeMethod("available", null)
+                    }
+                }
+            }
+            try {
+                getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(callback)
+                networkCallback = callback
+            } catch (_: RuntimeException) {
+                // Keep timer-based recovery if the OS rejects registration.
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "openclash/log_export")
             .setMethodCallHandler { call, result ->
                 if (call.method != "save" && call.method != "share") {

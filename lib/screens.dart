@@ -639,13 +639,19 @@ class _LogsPageState extends State<LogsPage> {
     super.dispose();
   }
 
-  List<LogEntry> get filtered => (paused ? frozen : widget.controller.logs)
-      .where(
-        (l) =>
-            (level == 'all' || l.level == level) &&
-            l.message.toLowerCase().contains(query.trim().toLowerCase()),
-      )
-      .toList();
+  List<LogEntry> get filtered {
+    final needle = query.trim().toLowerCase();
+    final entries = paused ? frozen : widget.controller.logs;
+    if (level == 'all' && needle.isEmpty) return entries.toList();
+    return entries
+        .where(
+          (l) =>
+              (level == 'all' || l.level == level) &&
+              (needle.isEmpty || l.message.toLowerCase().contains(needle)),
+        )
+        .toList();
+  }
+
   @override
   Widget build(BuildContext context) {
     final entries = filtered;
@@ -1124,27 +1130,44 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final c = widget.controller;
-    final liveConnectionIds = c.connections.map((item) => item['id']).toSet();
-    final connections = (paused ? frozen : source)
+  // Controller snapshots replace maps on update. Expando lets old frames expire.
+  final _searchText = Expando<String>();
+  List<Map<String, dynamic>>? _ruleSource;
+  String? _ruleQuery;
+  List<Map<String, dynamic>> _matches = [];
+
+  List<Map<String, dynamic>> visibleItems(DashboardController c) {
+    final needle = query.trim().toLowerCase();
+    bool matches(Map<String, dynamic> item) =>
+        needle.isEmpty ||
+        (_searchText[item] ??= item.toString().toLowerCase()).contains(needle);
+    if (showRules) {
+      if (needle.isEmpty) return c.rules;
+      if (!identical(c.rules, _ruleSource) || needle != _ruleQuery) {
+        _ruleSource = c.rules;
+        _ruleQuery = needle;
+        _matches = c.rules.where(matches).toList();
+      }
+      return _matches;
+    }
+    final items = paused ? frozen : source;
+    if (needle.isEmpty && sourceDevice == null && policyGroup == null) {
+      return items;
+    }
+    return items
         .where(
           (item) =>
               (sourceDevice == null || deviceOf(item) == sourceDevice) &&
               (policyGroup == null || chainOf(item).contains(policyGroup)) &&
-              item.toString().toLowerCase().contains(
-                query.trim().toLowerCase(),
-              ),
+              matches(item),
         )
         .toList();
-    final rules = c.rules
-        .where(
-          (item) => item.toString().toLowerCase().contains(
-            query.trim().toLowerCase(),
-          ),
-        )
-        .toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final items = visibleItems(c);
     return Column(
       children: [
         Padding(
@@ -1168,34 +1191,46 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
               const SizedBox(height: 18),
               Row(
                 children: [
-                  ChoiceChip(
-                    label: Text(
-                      paused
-                          ? '连接快照 ${frozen.length}'
-                          : query.trim().isNotEmpty && !showRules
-                          ? '近期连接 ${source.length}'
-                          : '活跃连接 ${c.connections.length}',
-                      style: const TextStyle(fontSize: 11),
+                  Expanded(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ChoiceChip(
+                            label: Text(
+                              paused
+                                  ? '连接快照 ${frozen.length}'
+                                  : query.trim().isNotEmpty && !showRules
+                                  ? '近期连接 ${source.length}'
+                                  : '活跃连接 ${c.connections.length}',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            selected: !showRules,
+                            onSelected: (_) => selectTab(false),
+                            showCheckmark: false,
+                          ),
+                          const SizedBox(width: 8),
+                          ChoiceChip(
+                            label: Text(
+                              '路由规则 ${c.rules.length}',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            selected: showRules,
+                            onSelected: (_) {
+                              unawaited(
+                                showRules ? c.loadRules() : c.ensureRules(),
+                              );
+                              selectTab(true);
+                            },
+                            showCheckmark: false,
+                          ),
+                        ],
+                      ),
                     ),
-                    selected: !showRules,
-                    onSelected: (_) => selectTab(false),
-                    showCheckmark: false,
-                  ),
-                  const SizedBox(width: 8),
-                  ChoiceChip(
-                    label: Text(
-                      '路由规则 ${c.rules.length}',
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                    selected: showRules,
-                    onSelected: (_) {
-                      selectTab(true);
-                      unawaited(c.loadRules());
-                    },
-                    showCheckmark: false,
                   ),
                   if (showRules) ...[
-                    const Spacer(),
                     IconButton(
                       tooltip: '管理规则集',
                       onPressed: () =>
@@ -1290,11 +1325,11 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
         Expanded(
           child: ListView.separated(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-            itemCount: (showRules ? rules.length : connections.length) + 1,
+            itemCount: items.length + 1,
             separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemBuilder: (context, i) {
-              if (i == (showRules ? rules.length : connections.length)) {
-                return (showRules ? rules.isEmpty : connections.isEmpty)
+              if (i == items.length) {
+                return items.isEmpty
                     ? EmptyState(
                         showRules
                             ? '暂无规则'
@@ -1309,7 +1344,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                     : const SizedBox.shrink();
               }
               if (showRules) {
-                final rule = rules[i];
+                final rule = items[i];
                 return Panel(
                   padding: const EdgeInsets.all(16),
                   child: Column(
@@ -1340,17 +1375,15 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                   ),
                 );
               }
-              final item = connections[i];
+              final item = items[i];
               final meta = item['metadata'] as Map<String, dynamic>? ?? {};
               final host = meta['host']?.toString();
               return Panel(
                 key: ValueKey('connection-${item['id']}'),
                 padding: const EdgeInsets.all(16),
                 child: InkWell(
-                  onTap: () => showConnection(
-                    item,
-                    liveConnectionIds.contains(item['id']),
-                  ),
+                  onTap: () =>
+                      showConnection(item, c.isConnectionActive(item['id'])),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -1374,12 +1407,12 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                               ),
                             ),
                           ),
-                          if (!liveConnectionIds.contains(item['id']))
+                          if (!c.isConnectionActive(item['id']))
                             Tag('已结束', color: context.muted),
                           IconButton(
                             tooltip: '关闭连接',
                             visualDensity: VisualDensity.compact,
-                            onPressed: !liveConnectionIds.contains(item['id'])
+                            onPressed: !c.isConnectionActive(item['id'])
                                 ? null
                                 : () => runAction(context, () async {
                                     await c.closeConnection('${item['id']}');

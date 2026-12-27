@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -8,6 +9,10 @@ import 'controller_store.dart';
 import 'group_traffic.dart';
 import 'connection_history.dart';
 import 'delay_settings.dart';
+
+@visibleForTesting
+Duration streamRetryDelay(int attempt) =>
+    Duration(seconds: (4 << attempt.clamp(0, 4)).clamp(4, 60));
 
 enum DashboardSection {
   session,
@@ -65,7 +70,17 @@ class DashboardController extends ChangeNotifier {
   final _providerUpdates = <(ClashApi, ProviderKind, String)>{};
   List<ProviderSummary> providersFor(ProviderKind kind) =>
       _providerSummaries[kind] ?? const [];
-  List<LogEntry> logs = [];
+  final _logs = ListQueue<LogEntry>(1500);
+  ListQueue<LogEntry> get logs => _logs;
+  set logs(Iterable<LogEntry> entries) {
+    _logs.clear();
+    for (final entry in entries) {
+      _addLog(entry);
+    }
+  }
+
+  Timer? _logFlush;
+  bool isConnectionActive(Object? id) => _connectionHistory.isActive(id);
   List<Map<String, dynamic>> rules = [];
   List<Map<String, dynamic>> _connections = [];
   final _connectionHistory = ConnectionHistory();
@@ -166,7 +181,24 @@ class DashboardController extends ChangeNotifier {
   final Set<String> liveStreams = {};
   final List<WebSocketChannel> _sockets = [];
   final List<StreamSubscription<dynamic>> _subscriptions = [];
-  final List<Timer> _retries = [];
+  final _retries = <String, Timer>{};
+  final _failures = <String, int>{};
+
+  void networkAvailable() {
+    if (_disposed || _backgrounded) return;
+    if (!connected) {
+      if (!_autoReconnectPaused && _reconnectTimer?.isActive == true) {
+        _reconnectTimer?.cancel();
+        unawaited(reconnect());
+      }
+      return;
+    }
+    for (final path in _retries.keys.toList()) {
+      _retries.remove(path)?.cancel();
+      unawaited(_listen(path, _streamGeneration));
+    }
+  }
+
   ClashApi? _api;
   Timer? _reconnectTimer;
   int _generation = 0;
@@ -220,6 +252,8 @@ class DashboardController extends ChangeNotifier {
 
   void _stop() {
     _generation++;
+    _rulesRequest = null;
+    _rulesLoadedAt = null;
     _delayRun?.cancel();
     _delayRun = null;
     _retryTargets.clear();
@@ -244,7 +278,10 @@ class DashboardController extends ChangeNotifier {
     _connectionHistoryExpiry = null;
     _connectionTrafficExpiry?.cancel();
     _groupTraffic.reset();
-    for (final timer in _retries) {
+    _logFlush?.cancel();
+    _logFlush = null;
+    _failures.clear();
+    for (final timer in _retries.values) {
       timer.cancel();
     }
     _retries.clear();
@@ -267,7 +304,7 @@ class DashboardController extends ChangeNotifier {
     _connections = [];
     _connectionHistory.clear();
     rules = [];
-    logs = [];
+    logs.clear();
     proxies = {};
     _providerNodes.clear();
     _providerSummaries.clear();
@@ -582,6 +619,7 @@ class DashboardController extends ChangeNotifier {
     WebSocketChannel? channel;
     StreamSubscription<dynamic>? subscription;
     var retryScheduled = false;
+    Duration? openedAt;
     void streamStatusChanged() => _emit([
       DashboardSection.streams,
       if (path == '/logs') DashboardSection.logs,
@@ -605,12 +643,17 @@ class DashboardController extends ChangeNotifier {
         _subscriptions.remove(subscription);
         unawaited(subscription.cancel());
       }
-      late Timer timer;
-      timer = Timer(const Duration(seconds: 4), () {
-        _retries.remove(timer);
+      // A quiet log socket can be healthy without receiving any frames.
+      if (openedAt != null &&
+          _trafficClock.elapsed - openedAt >= const Duration(seconds: 30)) {
+        _failures.remove(path);
+      }
+      final attempt = _failures[path] ?? 0;
+      _failures[path] = (attempt + 1).clamp(0, 4);
+      _retries[path] = Timer(streamRetryDelay(attempt), () {
+        _retries.remove(path);
         unawaited(_listen(path, generation));
       });
-      _retries.add(timer);
     }
 
     try {
@@ -645,12 +688,19 @@ class DashboardController extends ChangeNotifier {
                 _emit(const [DashboardSection.groupTraffic]);
               });
             }
-            if (path == '/logs') _addLog(LogEntry.fromJson(data));
+            if (path == '/logs') {
+              _addLog(LogEntry.fromJson(data));
+              _logFlush ??= Timer(const Duration(milliseconds: 100), () {
+                _logFlush = null;
+                _emit(const [DashboardSection.logs]);
+              });
+            }
+            _failures.remove(path);
             final firstFrame = liveStreams.add(path);
             interruptedStreams.remove(path);
+            if (path == '/logs' && !firstFrame) return;
             _emit([
               if (path != '/logs') DashboardSection.overview,
-              if (path == '/logs') DashboardSection.logs,
               if (path == '/connections') ...const [
                 DashboardSection.connections,
                 DashboardSection.groupTraffic,
@@ -666,6 +716,7 @@ class DashboardController extends ChangeNotifier {
       );
       _subscriptions.add(subscription);
       await channel.ready.timeout(const Duration(seconds: 12));
+      openedAt = _trafficClock.elapsed;
       if (current() && !retryScheduled && liveStreams.add(path)) {
         interruptedStreams.remove(path);
         streamStatusChanged();
@@ -681,8 +732,8 @@ class DashboardController extends ChangeNotifier {
   }
 
   void _addLog(LogEntry log) {
-    logs.add(log);
-    if (logs.length > 1500) logs.removeRange(0, logs.length - 1500);
+    if (logs.length >= 1500) logs.removeFirst();
+    logs.addLast(log);
   }
 
   void _readProxies(Map<String, dynamic> data) {
@@ -809,7 +860,12 @@ class DashboardController extends ChangeNotifier {
           }
         } else {
           await loadProviders(ProviderKind.rules);
-          if (identical(_api, api)) await loadRules();
+          if (identical(_api, api)) {
+            // A request started before the provider update may return stale rules.
+            _rulesRequest = null;
+            _rulesLoadedAt = null;
+            await loadRules();
+          }
         }
       } catch (e) {
         throw ApiException('已更新，但刷新列表失败：$e');
@@ -1061,17 +1117,40 @@ class DashboardController extends ChangeNotifier {
     }
   }
 
-  Future<void> loadRules() async {
-    if (_api == null) return;
+  Future<void>? _rulesRequest;
+  Duration? _rulesLoadedAt;
+  int _rulesRevision = 0;
+
+  Future<void> ensureRules() {
+    final loaded = _rulesLoadedAt;
+    if (loaded != null &&
+        _trafficClock.elapsed - loaded < const Duration(seconds: 30)) {
+      return Future.value();
+    }
+    return loadRules();
+  }
+
+  Future<void> loadRules() {
+    if (_api == null) return Future.value();
+    if (_rulesRequest != null) return _rulesRequest!;
+    final revision = ++_rulesRevision;
+    return _rulesRequest = _readRules(revision).whenComplete(() {
+      if (revision == _rulesRevision) _rulesRequest = null;
+    });
+  }
+
+  Future<void> _readRules(int revision) async {
     final generation = _generation;
+    bool current() => generation == _generation && revision == _rulesRevision;
     try {
       final data = await _api!.request('GET', '/rules');
-      if (generation == _generation) {
+      if (current()) {
         rules = (data['rules'] as List? ?? []).cast<Map<String, dynamic>>();
+        _rulesLoadedAt = _trafficClock.elapsed;
         _emit(const [DashboardSection.connections]);
       }
     } catch (e) {
-      if (generation == _generation) {
+      if (current()) {
         _addLog(LogEntry('warning', '规则读取失败：$e'));
         _emit(const [DashboardSection.logs]);
       }
@@ -1100,6 +1179,8 @@ class DashboardController extends ChangeNotifier {
   }
 
   void clearLogs() {
+    _logFlush?.cancel();
+    _logFlush = null;
     logs.clear();
     _emit(const [DashboardSection.logs]);
   }
