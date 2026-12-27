@@ -1988,7 +1988,7 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 25),
         Center(
           child: Text(
-            'OpenClash Mobile  1.1.0\nInspired by MetaCubeXD · Built with Flutter',
+            'OpenClash Mobile  1.1.1\nInspired by MetaCubeXD · Built with Flutter',
             textAlign: TextAlign.center,
             style: TextStyle(color: context.muted, fontSize: 10, height: 2),
           ),
