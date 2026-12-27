@@ -1,7 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
+
+const _backgroundThreshold = 64 * 1024;
+
+Map<String, dynamic> _decodeObject(String text) {
+  final value = jsonDecode(text);
+  if (value is! Map<String, dynamic>) throw const FormatException();
+  return value;
+}
+
+FutureOr<Map<String, dynamic>> decodeObject(String text) =>
+    text.length < _backgroundThreshold
+    ? _decodeObject(text)
+    : compute(_decodeObject, text, debugLabel: 'Controller JSON');
+
+Map<String, dynamic> _decodeResponse(http.Response response) =>
+    _decodeObject(response.body);
 
 enum ApiFailure { unreachable, authentication, response }
 
@@ -21,6 +38,25 @@ class ClashApi {
   final Uri base;
   final String secret;
   final http.Client _client;
+
+  // Only share idempotent list reads. Health checks and mutations stay independent.
+  final _pending = <String, Future<Map<String, dynamic>>>{};
+  final _revisions = <String, int>{};
+  int revision(String path) => _revisions[path] ?? 0;
+
+  void invalidate(String path) {
+    _pending.remove(path);
+    _revisions[path] = revision(path) + 1;
+  }
+
+  Future<Map<String, dynamic>> readList(String path) {
+    return _pending.putIfAbsent(path, () {
+      final version = _revisions[path] = revision(path) + 1;
+      return request('GET', path).whenComplete(() {
+        if (revision(path) == version) _pending.remove(path);
+      });
+    });
+  }
 
   static Uri validateAddress(String address) {
     final uri = Uri.tryParse(address.trim());
@@ -83,10 +119,21 @@ class ClashApi {
               : ApiFailure.response,
         );
       }
-      if (response.body.isEmpty) return {};
-      final data = jsonDecode(response.body);
-      if (data is! Map<String, dynamic>) throw const FormatException();
-      return data;
+      if (response.bodyBytes.isEmpty) return {};
+      if (response.bodyBytes.length >= _backgroundThreshold) {
+        // Do not transfer the request (including cancellation state) to the worker.
+        final payload = http.Response.bytes(
+          response.bodyBytes,
+          response.statusCode,
+          headers: response.headers,
+        );
+        return await compute(
+          _decodeResponse,
+          payload,
+          debugLabel: 'Controller HTTP',
+        );
+      }
+      return _decodeResponse(response);
     } on TimeoutException {
       throw ApiException('连接超时，请检查路由器地址和网络', failure: ApiFailure.unreachable);
     } on http.ClientException {

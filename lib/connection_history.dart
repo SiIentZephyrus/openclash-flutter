@@ -14,15 +14,29 @@ class ConnectionHistory {
 
   Duration? endedAt(String id) => _records[id]?.endedAt;
 
-  void update(List<Map<String, dynamic>> connections, {required Duration now}) {
+  /// Only use [takeOwnership] for decoded frames that are never edited in place.
+  void update(
+    List<Map<String, dynamic>> connections, {
+    required Duration now,
+    bool takeOwnership = false,
+  }) {
     prune(now);
     final active = <String>{};
     for (final item in connections) {
       final id = item['id'];
       if (id is! String || id.isEmpty || !active.add(id)) continue;
       // Replacing a value preserves its position as counters and metadata change.
-      _records[id] = _Record(Map<String, dynamic>.of(item));
-      _ended.remove(id);
+      final data = takeOwnership ? item : Map<String, dynamic>.of(item);
+      final record = _records[id];
+      if (record == null) {
+        _records[id] = _Record(data);
+      } else {
+        record.data = data;
+        if (record.endedAt != null) {
+          record.endedAt = null;
+          _ended.remove(id);
+        }
+      }
     }
     for (final id in _active) {
       if (!active.contains(id)) {
@@ -60,6 +74,6 @@ class ConnectionHistory {
 
 class _Record {
   _Record(this.data);
-  final Map<String, dynamic> data;
+  Map<String, dynamic> data;
   Duration? endedAt;
 }

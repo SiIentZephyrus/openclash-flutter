@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,7 +13,7 @@ Future<void> until(bool Function() ready) async {
 
 void main() {
   test('retry delay doubles up to one minute', () {
-    expect(List.generate(8, (i) => streamRetryDelay(i).inSeconds), [
+    expect(List.generate(8, (i) => retryDelay(i).inSeconds), [
       4,
       8,
       16,
@@ -23,6 +24,67 @@ void main() {
       60,
     ]);
   });
+
+  test(
+    'ordered large frames share history and only stalled periodic streams expire',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <String, WebSocket>{};
+      final c = DashboardController(streamTimeout: const Duration(seconds: 1));
+      final listener = server.listen((request) async {
+        if (WebSocketTransformer.isUpgradeRequest(request)) {
+          sockets[request.uri.path] = await WebSocketTransformer.upgrade(
+            request,
+          );
+          return;
+        }
+        request.response.write('{"proxies":{}, "providers":{}}');
+        await request.response.close();
+      });
+      Timer? heartbeat;
+      try {
+        await c.connect('http://127.0.0.1:${server.port}', '');
+        await until(() => c.liveStreams.length == 4);
+        heartbeat = Timer.periodic(const Duration(milliseconds: 100), (_) {
+          sockets['/traffic']!.add('{"up":1,"down":2}');
+          sockets['/memory']!.add('{}');
+        });
+        final frames = <int>[];
+        c.updatesFor(DashboardSection.connections).addListener(() {
+          if (c.connections.isNotEmpty) frames.add(c.connections.length);
+        });
+        sockets['/connections']!
+          ..add('x' * 70000)
+          ..add(
+            jsonEncode({
+              'connections': List.generate(
+                4000,
+                (i) => {'id': 'id-$i', 'upload': i},
+              ),
+            }),
+          )
+          ..add('{"connections":[{"id":"last"}]}');
+        await until(() => frames.length >= 2);
+        expect(frames, [4000, 1]);
+        expect(c.recentConnections.last, same(c.connections.single));
+        expect(c.recentConnections.length, 2001);
+        await until(
+          () => c.interruptedStreams.containsAll(['/connections', '/memory']),
+        );
+        expect(c.liveStreams, unorderedEquals(['/logs', '/traffic']));
+        await c.setBackgrounded(true);
+        expect(c.interruptedStreams, isEmpty);
+      } finally {
+        heartbeat?.cancel();
+        c.dispose();
+        for (final socket in sockets.values) {
+          await socket.close();
+        }
+        await listener.cancel();
+        await server.close(force: true);
+      }
+    },
+  );
 
   test(
     'bursts stay bounded, rule requests coalesce and only failed streams recover',

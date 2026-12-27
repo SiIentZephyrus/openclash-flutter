@@ -6,6 +6,38 @@ import 'package:openclash_client/clash_api.dart';
 import 'package:openclash_client/models.dart';
 
 void main() {
+  test(
+    'large HTTP JSON preserves Unicode and malformed payload errors',
+    () async {
+      final label = '香港🌏' * 20000;
+      final api = ClashApi(
+        'http://router',
+        '',
+        client: MockClient(
+          (request) async => http.Response(
+            request.url.path == '/valid'
+                ? jsonEncode({'label': label})
+                : 'x' * 70000,
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ),
+        ),
+      );
+      addTearDown(api.close);
+      expect((await api.request('GET', '/valid'))['label'], label);
+      await expectLater(
+        api.request('GET', '/invalid'),
+        throwsA(
+          isA<ApiException>().having(
+            (e) => e.failure,
+            'failure',
+            ApiFailure.response,
+          ),
+        ),
+      );
+    },
+  );
+
   test('validates controller endpoints and rejects embedded credentials', () {
     expect(
       ClashApi.validateAddress('http://192.168.1.1:9090/').toString(),

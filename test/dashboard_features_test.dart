@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -15,6 +16,62 @@ import 'support/fixture_controller.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test(
+    'overlapping refreshes share reads and pre-update results cannot roll back lists',
+    () async {
+      final counts = <String, int>{};
+      final stale = Completer<void>();
+      final started = Completer<void>();
+      var updated = false;
+      final c = controllerWith((request) async {
+        final path = request.url.path;
+        if (request.method == 'PUT') {
+          updated = true;
+          return http.Response('', 204);
+        }
+        final n = counts.update(path, (v) => v + 1, ifAbsent: () => 1);
+        final name = updated ? 'current' : 'previous';
+        if (path == '/proxies' && n == 2) {
+          started.complete();
+          await stale.future;
+        }
+        return jsonResponse(switch (path) {
+          '/proxies' => {
+            'proxies': {
+              name: {'type': 'Direct'},
+            },
+          },
+          '/providers/proxies' => {
+            'providers': {
+              'source': {
+                'vehicleType': 'HTTP',
+                'proxies': [
+                  {'name': 'node-$name', 'type': 'Trojan'},
+                ],
+              },
+            },
+          },
+          _ => initialResponse(path),
+        });
+      });
+      addTearDown(c.dispose);
+      await connect(c);
+      final old = Future.wait([
+        for (var i = 0; i < 30; i++) c.refresh(),
+        for (var i = 0; i < 30; i++) c.loadProviders(ProviderKind.proxies),
+      ]);
+      await started.future;
+      expect(counts['/proxies'], 2);
+      expect(counts['/providers/proxies'], 2);
+      await c.updateProvider(c.providersFor(ProviderKind.proxies).single);
+      expect(counts['/proxies'], 3);
+      expect(counts['/providers/proxies'], 3);
+      stale.complete();
+      await old;
+      expect(c.proxies.keys, unorderedEquals(['current', 'node-current']));
+    },
+  );
 
   test(
     'provider updates refresh nodes and rule counts, including encoded names',

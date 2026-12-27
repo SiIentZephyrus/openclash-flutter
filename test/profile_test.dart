@@ -7,6 +7,42 @@ import 'support/profile_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets(
+    'HTTP retries back off, recover on network change and reset after success',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final store = MemoryControllerStore()
+        ..profile = ControllerProfile('http://offline', '');
+      final api = ApiRecorder();
+      final c = DashboardController(store: store, apiFactory: api.create);
+      try {
+        await c.initialize();
+        expect(api.credentials, hasLength(1));
+        await tester.pump(const Duration(seconds: 4));
+        expect(api.credentials, hasLength(2));
+        await tester.pump(const Duration(seconds: 7));
+        expect(api.credentials, hasLength(2));
+        await tester.pump(const Duration(seconds: 1));
+        expect(api.credentials, hasLength(3));
+        api.unavailableHosts.clear();
+        c.networkAvailable();
+        await tester.pump();
+        expect(c.connected, isTrue);
+        api.unavailableHosts.add('offline');
+        await c.reconnect();
+        expect(c.connected, isFalse);
+        await tester.pump(const Duration(seconds: 4));
+        expect(api.credentials, hasLength(6));
+        await c.setBackgrounded(true);
+        c.networkAvailable();
+        await tester.pump(const Duration(minutes: 2));
+        expect(api.credentials, hasLength(6));
+      } finally {
+        c.dispose();
+      }
+    },
+  );
+
   test(
     'fresh install has no controller and no sample data or network requests',
     () async {
